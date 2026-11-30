@@ -25,6 +25,9 @@ button{padding:11px 18px;border:0;border-radius:9px;background:#2f7cf6;color:#ff
 button:active{transform:translateY(1px)}
 button.g{background:#2a313c}
 #m{margin-top:14px;font-size:13px;color:#8b95a3;white-space:pre-wrap;min-height:18px}
+.fx{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.fx button{padding:10px 6px;font-size:14px}
+.fx button.on{background:#2f7cf6}
 </style>
 </head>
 <body>
@@ -42,6 +45,14 @@ button.g{background:#2a313c}
     <span class="s" id="sl" style="margin:0">40 мс</span>
   </div>
 
+  <label>Анимация</label>
+  <div class="fx">
+    <button class="g fx" data-fx="static">Текст</button>
+    <button class="g fx" data-fx="rainbow">Радуга</button>
+    <button class="g fx" data-fx="plasma">Плазма</button>
+    <button class="g fx" data-fx="sparkle">Искры</button>
+  </div>
+
   <div style="margin-top:18px;display:flex;gap:10px">
     <button onclick="send()">Отправить</button>
     <button class="g" onclick="go('/api/clear')">Очистить</button>
@@ -51,6 +62,26 @@ button.g{background:#2a313c}
 </div>
 <script>
 var $ = function (id) { return document.getElementById(id); };
+var cur = 'static';
+
+/* Highlight the active effect button without contacting the panel. */
+function markFx(name) {
+  cur = name;
+  var b = document.querySelectorAll('.fx button');
+  for (var i = 0; i < b.length; i++) {
+    b[i].className = 'g fx' + (b[i].dataset.fx === name ? ' on' : '');
+  }
+}
+
+function setFx(name) {
+  markFx(name);
+  go('/api/effect', name);
+}
+
+var fxButtons = document.querySelectorAll('.fx button');
+for (var i = 0; i < fxButtons.length; i++) {
+  fxButtons[i].onclick = function () { setFx(this.dataset.fx); };
+}
 var v = $('v'), sl = $('sl');
 v.oninput = function () { sl.textContent = v.value + ' мс'; };
 
@@ -74,6 +105,7 @@ function status() {
     if (!$('t').value) { $('t').value = j.text; }
     $('c').value = '#' + j.color;
     v.value = j.speed; sl.textContent = j.speed + ' мс';
+    if (j.effect && j.effect !== cur) { markFx(j.effect); }
   }).catch(function () { $('s').textContent = 'нет связи с табло'; });
 }
 

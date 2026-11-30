@@ -90,8 +90,15 @@ low_level_init(struct netif *netif)
 
   netif->mtu = 1500;
 
-  /* broadcast + ARP + link-up */
-  netif->flags = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP | NETIF_FLAG_LINK_UP;
+  /* broadcast + ARP. LINK_UP is deliberately *not* set here: the PHY has
+   * just been reset and is still autonegotiating, so the link is not usable
+   * yet. If we claim it is, lwIP sends a gratuitous ARP immediately (see
+   * netif_issue_reports) and that frame is handed to the MAC before the
+   * PHY's TX path is alive. The frame then never leaves the TX FIFO, the
+   * DMA stays in "waiting for status" forever and *no* packet is ever
+   * transmitted. main() calls netif_set_link_up() once the PHY reports a
+   * link, which also sends the announcement at a moment when it works. */
+  netif->flags = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP;
 
   /* Chained DMA descriptor lists */
   ETH_DMATxDescChainInit(DMATxDscrTab, &Tx_Buff[0][0], ETH_TXBUFNB);
@@ -116,6 +123,60 @@ low_level_init(struct netif *netif)
 }
 
 /* ------------------------------------------------------------------ */
+/* Recover from a stalled transmit path                                */
+/* ------------------------------------------------------------------ */
+/* The RTL8201BL only provides TX_CLK once it has a link and is out of
+ * reset. If a frame is queued before that (lwIP answers an ARP request the
+ * instant it arrives, no matter what netif->flags says), the MAC never
+ * drains its TX FIFO, the DMA parks in "waiting for status" and *every*
+ * later frame stays stuck behind it - the device is then unreachable until
+ * it is rebooted. Restarting the transmit side clears that state. */
+void
+ethernetif_tx_recover(void)
+{
+  int i;
+
+  /* Stop the MAC transmitter, flush whatever is stuck in the TX FIFO and
+   * throw away the current descriptor ring. */
+  ETH->MACCR &= ~ETH_MACCR_TE;
+  ETH->DMAOMR |= ETH_DMAOMR_FTF;
+  for (i = 0; i < 1000 && (ETH->DMAOMR & ETH_DMAOMR_FTF) != 0; i++) {
+    ;
+  }
+  ETH->DMASR = ETH_DMASR_TS;
+
+  ETH_DMATxDescChainInit(DMATxDscrTab, &Tx_Buff[0][0], ETH_TXBUFNB);
+#ifdef CHECKSUM_BY_HARDWARE
+  for (i = 0; i < ETH_TXBUFNB; i++) {
+    ETH_DMATxDescChecksumInsertionConfig(&DMATxDscrTab[i],
+                                         ETH_DMATxDesc_ChecksumTCPUDPICMPFull);
+  }
+#endif
+
+  ETH->MACCR |= ETH_MACCR_TE;
+  ETH->DMATPDR = 0;
+}
+
+/* Called from the main loop while the link is up. "Waiting for status" is a
+ * normal state for the duration of one frame (microseconds), but if it is
+ * still there on two consecutive checks the MAC has stopped draining its TX
+ * FIFO and the whole ring is wedged. */
+void
+ethernetif_tx_watchdog(void)
+{
+  static uint8_t stalled;
+
+  if ((ETH->DMASR & ETH_DMASR_TPS) == ETH_DMASR_TPS_Waiting) {
+    if (++stalled >= 2) {
+      stalled = 0;
+      ethernetif_tx_recover();
+    }
+  } else {
+    stalled = 0;
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Transmit a packet (may be a chained pbuf)                           */
 /* ------------------------------------------------------------------ */
 static err_t
@@ -126,7 +187,13 @@ low_level_output(struct netif *netif, struct pbuf *p)
   uint16_t l = 0;
   uint8_t *buffer;
 
-  (void)netif;
+  /* No link, no TX: the PHY would not clock the frame out and the DMA would
+   * stay parked in "waiting for status" forever. Dropping the frame is
+   * harmless (lwIP retransmits TCP, ARP resolves again) and keeps the
+   * transmit ring usable. */
+  if ((netif->flags & NETIF_FLAG_LINK_UP) == 0) {
+    return ERR_IF;
+  }
 
   /* Wait briefly for the DMA to release the current Tx descriptor. Writing
    * into a buffer the DMA still owns would corrupt the frame in flight. */
@@ -144,6 +211,21 @@ low_level_output(struct netif *netif, struct pbuf *p)
   for (q = p; q != NULL; q = q->next) {
     memcpy(&buffer[l], q->payload, q->len);
     l = (uint16_t)(l + q->len);
+  }
+
+  /* The STM32F107 MAC's "fully calculated" checksum insertion is only correct
+   * for TCP/UDP, which include the IPv4 pseudo-header in the checksum.  For
+   * ICMP the pseudo-header does not exist, so the hardware-inserted value is
+   * wrong and the peer silently drops every echo reply (ping never works).
+   * lwIP already computes a correct ICMP checksum in software
+   * (CHECKSUM_GEN_ICMP == 1), so bypass the MAC for ICMP frames only. */
+  if (l >= 34 && buffer[12] == 0x08 && buffer[13] == 0x00 && buffer[23] == 1) {
+    /* ICMP: let the MAC fix up only the IPv4 header checksum, keep the
+     * software-computed ICMP checksum. */
+    DMATxDescToSet->Status &= ~ETH_DMATxDesc_CIC;
+    DMATxDescToSet->Status |= ETH_DMATxDesc_CIC_IPV4Header;
+  } else {
+    DMATxDescToSet->Status |= ETH_DMATxDesc_CIC_TCPUDPICMP_Full;
   }
 
   ETH_TxPkt_ChainMode(l);
@@ -294,10 +376,16 @@ ETH_TxPkt_ChainMode(uint16_t FrameLength)
   DMATxDescToSet->Status |= ETH_DMATxDesc_LS | ETH_DMATxDesc_FS;
   DMATxDescToSet->Status |= ETH_DMATxDesc_OWN;
 
+  /* Wake the DMA unconditionally.  Once the DMA has drained the descriptor
+   * ring it goes to the Suspended state (DMASR.TPS == 110) and will not pick
+   * up a freshly queued descriptor until a Transmit Poll Demand is issued.
+   * The ST reference driver only kicks the DMA when TBUS is set, which is
+   * not enough for a polled design: the ring then wedges with OWN=1 and
+   * TPS stuck at "waiting for status", and nothing is ever transmitted. */
   if ((ETH->DMASR & ETH_DMASR_TBUS) != 0) {
     ETH->DMASR = ETH_DMASR_TBUS;
-    ETH->DMATPDR = 0;
   }
+  ETH->DMATPDR = 0;
 
   DMATxDescToSet = (ETH_DMADESCTypeDef *)DMATxDescToSet->Buffer2NextDescAddr;
 

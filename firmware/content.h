@@ -15,6 +15,14 @@
 /* Maximum length of the UTF-8 text buffer (including the terminator). */
 #define CONTENT_MAX_TEXT 96
 
+/* Render effects. STATIC is the plain coloured text (scrolling when it does
+ * not fit); the others animate regardless of the text. */
+#define CONTENT_EFFECT_STATIC   0
+#define CONTENT_EFFECT_RAINBOW  1
+#define CONTENT_EFFECT_PLASMA   2
+#define CONTENT_EFFECT_SPARKLE  3
+#define CONTENT_EFFECT_COUNT    4
+
 void content_init(void);
 
 /* Replace the text. Text longer than the panel scrolls automatically. */
@@ -35,6 +43,11 @@ void content_fill(uint8_t r, uint8_t g, uint8_t b);
 
 /* Redraw / advance the marquee. Call from the main loop with sys_now(). */
 void content_tick(uint32_t now_ms);
+
+/* Select an animation effect (CONTENT_EFFECT_*). */
+void content_set_effect(uint8_t effect);
+uint8_t content_effect(void);
+const char *content_effect_name(void);
 
 /* Current values (for the status pages). */
 const char *content_text(void);

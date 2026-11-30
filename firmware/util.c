@@ -121,3 +121,69 @@ uint8_t util_parse_u32(const char *s, uint16_t n, uint32_t *out)
   *out = v;
   return 1;
 }
+
+/* ------------------------------------------------------------------ */
+/* Effect names                                                        */
+/* ------------------------------------------------------------------ */
+static uint8_t name_is(const char *s, uint16_t n, const char *word)
+{
+  uint16_t i = 0;
+
+  while (word[i] != '\0') {
+    if (i >= n) {
+      return 0;
+    }
+    char a = s[i];
+    char b = word[i];
+
+    if (a >= 'A' && a <= 'Z') {
+      a = (char)(a - 'A' + 'a');
+    }
+    if (a != b) {
+      return 0;
+    }
+    i++;
+  }
+  return i == n;
+}
+
+uint8_t util_parse_effect(const char *s, uint16_t n, uint8_t *out)
+{
+  uint16_t i = 0;
+
+  while (i < n && (s[i] == ' ' || s[i] == '\t')) {
+    i++;
+  }
+  while (n > i && (s[n - 1] == ' ' || s[n - 1] == '\t' ||
+                   s[n - 1] == '\r' || s[n - 1] == '\n')) {
+    n--;
+  }
+  if (i >= n) {
+    return 0;
+  }
+
+  s += i;
+  n = (uint16_t)(n - i);
+
+  /* Tolerate form-encoded bodies ("effect=rainbow") as well as bare names. */
+  for (i = 0; i < n; i++) {
+    if (s[i] == '=') {
+      s += i + 1;
+      n = (uint16_t)(n - i - 1);
+      break;
+    }
+  }
+
+  if (name_is(s, n, "static") || name_is(s, n, "none") || name_is(s, n, "0")) {
+    *out = 0;
+  } else if (name_is(s, n, "rainbow") || name_is(s, n, "1")) {
+    *out = 1;
+  } else if (name_is(s, n, "plasma") || name_is(s, n, "2")) {
+    *out = 2;
+  } else if (name_is(s, n, "sparkle") || name_is(s, n, "3")) {
+    *out = 3;
+  } else {
+    return 0;
+  }
+  return 1;
+}

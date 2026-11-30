@@ -20,12 +20,16 @@
 #include "misc.h"
 #include "stm32_eth.h"
 
-/* RTL8201BL register 17: speed/duplex status.
- * The ST driver expects a DP83848-style status register (reg 16), which on
- * the RTL8201BL is the autonegotiation advertisement register instead. */
-#define PHY_RTL8201_RSR       17
-#define RTL8201_RSR_SPEED     ((uint16_t)0x4000)  /* 1 = 10 Mbps, 0 = 100 Mbps */
-#define RTL8201_RSR_DUPLEX    ((uint16_t)0x2000)  /* 1 = full duplex           */
+/* IEEE 802.3 autonegotiation link-partner abilities (register 5). These bits
+ * are standardised, unlike the vendor-specific "PHY specific status" register
+ * whose layout differs between Realtek parts. On this board the vendor
+ * register read back as "100 Mbps half duplex" on a full-duplex link, which
+ * made the MAC abort every frame with "no carrier". */
+#define PHY_ANLPAR            5
+#define PHY_100BTX_FULL       ((uint16_t)0x0100)
+#define PHY_100BTX_HALF       ((uint16_t)0x0080)
+#define PHY_10BT_FULL         ((uint16_t)0x0040)
+#define PHY_10BT_HALF         ((uint16_t)0x0020)
 
 /* ------------------------------------------------------------------ */
 /* Ethernet GPIO (MII, default/non-remapped pin mapping)               */
@@ -128,9 +132,12 @@ void board_init(void)
 /* ------------------------------------------------------------------ */
 /* PHY speed / duplex                                                  */
 /* ------------------------------------------------------------------ */
+/* Program the MAC from the PHY's link state. Called once after initialisation
+ * and again whenever the link comes back up, never from the steady-state
+ * poll: MDIO accesses are slow and disturb the TX path. */
 static void eth_apply_speed_duplex(void)
 {
-  uint16_t bsr, rsr;
+  uint16_t bsr, anlpar;
   uint32_t maccr, want;
 
   bsr = ETH_ReadPHYRegister(PHY_ADDRESS, PHY_BSR);
@@ -140,14 +147,28 @@ static void eth_apply_speed_duplex(void)
     return;
   }
 
-  rsr = ETH_ReadPHYRegister(PHY_ADDRESS, PHY_RTL8201_RSR);
-
-  want = 0;
-  if ((rsr & RTL8201_RSR_SPEED) == 0) {
-    want |= ETH_MACCR_FES;       /* 100 Mbps (the bit means "fast") */
+  /* Only trust the partner's advertised abilities when autonegotiation
+   * actually completed. On a link established by parallel detection the
+   * register holds stale bits (on this board it reads back as "100 Mbps
+   * half duplex" even on a full-duplex link), which would make the MAC
+   * abort every frame with "no carrier". */
+  anlpar = 0;
+  if ((bsr & PHY_AutoNego_Complete) != 0) {
+    anlpar = ETH_ReadPHYRegister(PHY_ADDRESS, PHY_ANLPAR);
   }
-  if ((rsr & RTL8201_RSR_DUPLEX) != 0) {
-    want |= ETH_MACCR_DM;        /* full duplex */
+
+  if ((anlpar & PHY_100BTX_FULL) != 0) {
+    want = ETH_MACCR_FES | ETH_MACCR_DM;
+  } else if ((anlpar & PHY_100BTX_HALF) != 0) {
+    want = ETH_MACCR_FES;
+  } else if ((anlpar & PHY_10BT_FULL) != 0) {
+    want = ETH_MACCR_DM;
+  } else if ((anlpar & PHY_10BT_HALF) != 0) {
+    want = 0;
+  } else {
+    /* No usable autonegotiation result (parallel detection or a forced
+     * link): assume the overwhelmingly common 100 Mbps full duplex. */
+    want = ETH_MACCR_FES | ETH_MACCR_DM;
   }
 
   maccr = ETH->MACCR;
@@ -165,74 +186,154 @@ static void eth_apply_speed_duplex(void)
 /* ------------------------------------------------------------------ */
 /* Ethernet MAC + PHY configuration                                    */
 /* ------------------------------------------------------------------ */
-int eth_init(void)
+/* The RTL8201BL is reset once and then left autonegotiating.
+ *
+ * Two things must be avoided here, both of which wedged the link:
+ *
+ *  1. ETH_Init()'s "autonegotiation disabled" path writes BMCR = 0x2100
+ *     (AN off, 100 Mbps full duplex). The switch then sees no FLP bursts,
+ *     falls back to parallel detection, latches 100 Mbps *half* duplex while
+ *     our MAC stays full duplex, and every frame is aborted with "no
+ *     carrier". Autonegotiation is therefore never switched off.
+ *
+ *  2. Transmitting before the PHY has a link. The RTL8201BL only clocks
+ *     TX_CLK once it is out of reset with a valid link; a frame queued
+ *     earlier never leaves the TX FIFO, the DMA parks in "waiting for
+ *     status" and every later frame queues behind it. That is handled in
+ *     ethernetif.c (frames are dropped while the link is down and the
+ *     transmit path is restarted when the link comes up).
+ *
+ * ETH_Init() itself is not used: it resets the PHY and then blocks for
+ * seconds waiting for the link, and it re-resets the PHY after the MAC/DMA
+ * are already running. Instead the PHY is reset here, once, while the MAC is
+ * still idle, and MACCR/MACFFR/.../DMABMR are then written directly with the
+ * same values ETH_Init() would use. Speed and duplex are applied by
+ * eth_apply_speed_duplex() when the link comes up.
+ */
+
+/* Program MACCR/MACFFR/MACFCR/MACVLANTR/DMAOMR/DMABMR. The MAC peripheral must
+ * have been reset beforehand. TE/RE are left off; ETH_Start() enables them. */
+static void eth_mac_dma_config(uint8_t speed_100, uint8_t full_duplex)
 {
   ETH_InitTypeDef e;
-  uint32_t ok;
-
-  /* MCO output: HSE (25 MHz) is the RTL8201BL reference clock */
-  RCC_MCOConfig(RCC_MCO_HSE);
-
-  /* Reset the MAC, then take it out of reset */
-  ETH_DeInit();
-  ETH_SoftwareReset();
-  while (ETH_GetSoftwareResetStatus() == SET) {
-    ;
-  }
+  uint32_t tmp;
 
   ETH_StructInit(&e);
 
-  /* Autonegotiation is left to the PHY (see below), not to ETH_Init(): its
-   * wait loops poll the PHY up to PHY_READ_TO (327679) times, which would
-   * stall boot for many seconds when no cable is plugged in. A fixed
-   * 100 Mbps full duplex is set here and corrected by
-   * eth_apply_speed_duplex() once the link is actually up. */
-  e.ETH_AutoNegotiation = ETH_AutoNegotiation_Disable;
-  e.ETH_Speed = ETH_Speed_100M;
-  e.ETH_Mode = ETH_Mode_FullDuplex;
-  e.ETH_LoopbackMode = ETH_LoopbackMode_Disable;
-  e.ETH_RetryTransmission = ETH_RetryTransmission_Disable;
-  e.ETH_AutomaticPadCRCStrip = ETH_AutomaticPadCRCStrip_Disable;
-  e.ETH_ReceiveAll = ETH_ReceiveAll_Disable;
-  e.ETH_BroadcastFramesReception = ETH_BroadcastFramesReception_Enable;
-  e.ETH_PromiscuousMode = ETH_PromiscuousMode_Disable;
-  e.ETH_MulticastFramesFilter = ETH_MulticastFramesFilter_Perfect;
-  e.ETH_UnicastFramesFilter = ETH_UnicastFramesFilter_Perfect;
+  e.ETH_Watchdog = ETH_Watchdog_Enable;
+  e.ETH_Jabber = ETH_Jabber_Enable;
+  e.ETH_CarrierSense = ETH_CarrierSense_Enable;
+  e.ETH_Speed = speed_100 ? ETH_Speed_100M : ETH_Speed_10M;
+  e.ETH_Mode = full_duplex ? ETH_Mode_FullDuplex : ETH_Mode_HalfDuplex;
 #ifdef CHECKSUM_BY_HARDWARE
   e.ETH_ChecksumOffload = ETH_ChecksumOffload_Enable;
 #endif
+  e.ETH_BroadcastFramesReception = ETH_BroadcastFramesReception_Enable;
 
   /* Store-and-forward + checksum offload needs a full frame in the FIFO */
   e.ETH_DropTCPIPChecksumErrorFrame = ETH_DropTCPIPChecksumErrorFrame_Enable;
   e.ETH_ReceiveStoreForward = ETH_ReceiveStoreForward_Enable;
   e.ETH_TransmitStoreForward = ETH_TransmitStoreForward_Enable;
-
-  e.ETH_ForwardErrorFrames = ETH_ForwardErrorFrames_Disable;
-  e.ETH_ForwardUndersizedGoodFrames = ETH_ForwardUndersizedGoodFrames_Disable;
   e.ETH_SecondFrameOperate = ETH_SecondFrameOperate_Enable;
+
   e.ETH_AddressAlignedBeats = ETH_AddressAlignedBeats_Enable;
   e.ETH_FixedBurst = ETH_FixedBurst_Enable;
   e.ETH_RxDMABurstLength = ETH_RxDMABurstLength_32Beat;
   e.ETH_TxDMABurstLength = ETH_TxDMABurstLength_32Beat;
   e.ETH_DMAArbitration = ETH_DMAArbitration_RoundRobin_RxTx_2_1;
 
-  /* ETH_Init() only fails if the PHY does not answer on the MDIO bus; that
-   * must not stop the firmware, so we carry on and let eth_link_poll() pick
-   * the link up whenever it appears. */
-  ok = ETH_Init(&e, PHY_ADDRESS);
+  /* --- MACCR --- */
+  tmp = ETH->MACCR & 0xFF20810Fu;      /* MACCR_CLEAR_MASK */
+  tmp |= e.ETH_Watchdog | e.ETH_Jabber | e.ETH_InterFrameGap |
+         e.ETH_CarrierSense | e.ETH_Speed | e.ETH_ReceiveOwn |
+         e.ETH_LoopbackMode | e.ETH_Mode | e.ETH_ChecksumOffload |
+         e.ETH_RetryTransmission | e.ETH_AutomaticPadCRCStrip |
+         e.ETH_BackOffLimit | e.ETH_DeferralCheck;
+  ETH->MACCR = tmp;
 
-  if (ok) {
-    /* Let the RTL8201BL negotiate with the switch: advertise the reset
-     * default (10/100 Mbps, half/full duplex) and restart autonegotiation.
-     * The result is read back by eth_apply_speed_duplex(). */
-    ETH_WritePHYRegister(PHY_ADDRESS, PHY_BCR,
-                         PHY_AutoNegotiation | PHY_Restart_AutoNegotiation);
+  /* --- MACFFR + hash table --- */
+  ETH->MACFFR = e.ETH_ReceiveAll | e.ETH_SourceAddrFilter |
+                e.ETH_PassControlFrames | e.ETH_BroadcastFramesReception |
+                e.ETH_DestinationAddrFilter | e.ETH_PromiscuousMode |
+                e.ETH_MulticastFramesFilter | e.ETH_UnicastFramesFilter;
+  ETH->MACHTHR = 0;
+  ETH->MACHTLR = 0;
+
+  /* --- MACFCR (flow control off) --- */
+  tmp = ETH->MACFCR & 0x0000FF41u;     /* MACFCR_CLEAR_MASK */
+  tmp |= (e.ETH_PauseTime << 16) | e.ETH_ZeroQuantaPause |
+         e.ETH_PauseLowThreshold | e.ETH_UnicastPauseFrameDetect |
+         e.ETH_ReceiveFlowControl | e.ETH_TransmitFlowControl;
+  ETH->MACFCR = tmp;
+
+  /* --- MACVLANTR --- */
+  ETH->MACVLANTR = e.ETH_VLANTagComparison | e.ETH_VLANTagIdentifier;
+
+  /* --- DMAOMR --- */
+  tmp = ETH->DMAOMR & 0xF8DE3F23u;     /* DMAOMR_CLEAR_MASK */
+  tmp |= e.ETH_DropTCPIPChecksumErrorFrame | e.ETH_ReceiveStoreForward |
+         e.ETH_FlushReceivedFrame | e.ETH_TransmitStoreForward |
+         e.ETH_TransmitThresholdControl | e.ETH_ForwardErrorFrames |
+         e.ETH_ForwardUndersizedGoodFrames | e.ETH_ReceiveThresholdControl |
+         e.ETH_SecondFrameOperate;
+  ETH->DMAOMR = tmp;
+
+  /* --- DMABMR --- */
+  ETH->DMABMR = e.ETH_AddressAlignedBeats | e.ETH_FixedBurst |
+                e.ETH_RxDMABurstLength | e.ETH_TxDMABurstLength |
+                (e.ETH_DescriptorSkipLength << 2) | e.ETH_DMAArbitration |
+                ETH_DMABMR_USP;
+}
+
+int eth_init(void)
+{
+  uint32_t i;
+
+  /* MCO output: HSE (25 MHz) is the RTL8201BL reference clock */
+  RCC_MCOConfig(RCC_MCO_HSE);
+
+  /* Reset the MAC/DMA peripheral, then make MDIO usable again
+   * (CR = Div42, i.e. 2.4 MHz MDC for the 72 MHz HCLK). */
+  ETH_DeInit();
+  ETH_SoftwareReset();
+  while (ETH_GetSoftwareResetStatus() == SET) {
+    ;
+  }
+  ETH->MACMIIAR = ETH_MACMIIAR_CR_Div42;
+
+  /* Reset the PHY once - this clears whatever state a previous firmware run
+   * left behind (a reboot does not reset the RTL8201BL) - and leave it
+   * autonegotiating. A PHY reset is only safe while the MAC is idle, which is
+   * the case here. */
+  ETH_WritePHYRegister(PHY_ADDRESS, PHY_BCR, PHY_Reset);
+
+  /* The reset is self-clearing and takes a couple of milliseconds. Give the
+   * PHY that time (~10 ms at 72 MHz), then poll for completion - but only
+   * briefly: a PHY that does not answer at all (no 25 MHz reference, dead
+   * part) must not hang the panel at boot, it just means there is no
+   * network. */
+  for (i = 0; i < 180000u; i++) {
+    __NOP();
+  }
+  for (i = 0; i < 20u; i++) {
+    if ((ETH_ReadPHYRegister(PHY_ADDRESS, PHY_BCR) & PHY_Reset) == 0) {
+      break;
+    }
   }
 
-  /* Apply the real speed/duplex (see the RTL8201BL note above). */
-  eth_apply_speed_duplex();
+  ETH_WritePHYRegister(PHY_ADDRESS, PHY_BCR,
+                       PHY_AutoNegotiation | PHY_Restart_AutoNegotiation);
 
-  return (ok ? BOARD_ETH_OK : BOARD_ETH_NO_LINK);
+  /* Program the MAC/DMA for 100 Mbps full duplex; the negotiated mode is
+   * applied by eth_link_poll() as soon as the link comes up. */
+  eth_mac_dma_config(1, 1);
+
+  /* Right after the reset the link is still down, so this normally returns
+   * BOARD_ETH_NO_LINK; the main loop brings the netif up when the PHY has
+   * finished negotiating. */
+  return ((ETH_ReadPHYRegister(PHY_ADDRESS, PHY_BSR) & PHY_Linked_Status) != 0)
+             ? BOARD_ETH_OK
+             : BOARD_ETH_NO_LINK;
 }
 
 /* ------------------------------------------------------------------ */
@@ -240,10 +341,17 @@ int eth_init(void)
 /* ------------------------------------------------------------------ */
 int eth_link_poll(void)
 {
+  static uint8_t was_up;
+
   if ((ETH_ReadPHYRegister(PHY_ADDRESS, PHY_BSR) & PHY_Linked_Status) == 0) {
+    was_up = 0;
     return BOARD_ETH_NO_LINK;
   }
 
-  eth_apply_speed_duplex();
+  if (!was_up) {
+    /* Link just came up: take the negotiated mode over once. */
+    was_up = 1;
+    eth_apply_speed_duplex();
+  }
   return BOARD_ETH_OK;
 }

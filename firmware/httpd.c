@@ -8,12 +8,13 @@
  *
  * Endpoints:
  *   GET  /              the control page (firmware/web/index.html)
- *   GET  /api/status    JSON with ip/mac/uptime/link/text/colour/speed
+ *   GET  /api/status    JSON with ip/mac/uptime/link/effect/text/colour/speed
  *   POST /api/text      body = UTF-8 text
  *   POST /api/color     body = rrggbb
  *   POST /api/bg        body = rrggbb (background)
  *   POST /api/fill      body = rrggbb (solid fill, no text)
  *   POST /api/speed     body = decimal milliseconds per scroll step
+ *   POST /api/effect    body = static | rainbow | plasma | sparkle
  *   POST /api/clear     blank the panel
  */
 
@@ -210,7 +211,9 @@ static uint16_t build_status(char *out, uint16_t cap)
   p = fmt_u32(p, netif_is_link_up(&g_netif) ? 1u : 0u);
   p = fmt_str(p, ",\"speed\":");
   p = fmt_u32(p, content_speed());
-  p = fmt_str(p, ",\"color\":\"#");
+  p = fmt_str(p, ",\"effect\":\"");
+  p = fmt_str(p, content_effect_name());
+  p = fmt_str(p, "\",\"color\":\"#");
   p = fmt_hex6(p, content_color_hex());
   p = fmt_str(p, "\",\"bg\":\"#");
   p = fmt_hex6(p, content_background_hex());
@@ -312,6 +315,19 @@ static void http_dispatch(struct http_conn *c)
     }
     content_set_speed((uint16_t)ms);
     http_reply_text(c, "200 OK", "скорость принята\n");
+    return;
+  }
+
+  if (strcmp(c->path, "/api/effect") == 0) {
+    uint8_t e;
+
+    if (!util_parse_effect(body, blen, &e)) {
+      http_reply_text(c, "400 Bad Request",
+                      "эффект: static, rainbow, plasma, sparkle\n");
+      return;
+    }
+    content_set_effect(e);
+    http_reply_text(c, "200 OK", "эффект принят\n");
     return;
   }
 

@@ -9,6 +9,7 @@
  *   BG <r> <g> <b>        background colour
  *   FILL <r> <g> <b>      solid fill, no text
  *   SPEED <ms>            scroll step in milliseconds (10..1000)
+ *   EFFECT <name>         static | rainbow | plasma | sparkle
  *   CLEAR                 blank the panel
  *   STATUS                one-line state dump
  *   PING                  -> PONG
@@ -128,6 +129,8 @@ static void proto_status(struct proto_conn *c)
   p = fmt_hex6(p, content_background_hex());
   p = fmt_str(p, " speed=");
   p = fmt_u32(p, content_speed());
+  p = fmt_str(p, " effect=");
+  p = fmt_str(p, content_effect_name());
   p = fmt_str(p, " text=\"");
   p = fmt_str(p, content_text());
   p = fmt_str(p, "\"\n");
@@ -180,6 +183,15 @@ static void proto_process(struct proto_conn *c, char *line)
     }
     content_set_speed((uint16_t)ms);
     proto_send(c, "OK\n");
+  } else if (cmd_is(line, "EFFECT", &rest)) {
+    uint8_t e;
+
+    if (!util_parse_effect(rest, (uint16_t)strlen(rest), &e)) {
+      proto_send(c, "ERR effect: static, rainbow, plasma, sparkle\n");
+      return;
+    }
+    content_set_effect(e);
+    proto_send(c, "OK\n");
   } else if (cmd_is(line, "CLEAR", &rest)) {
     (void)rest;
     content_clear();
@@ -193,7 +205,8 @@ static void proto_process(struct proto_conn *c, char *line)
   } else if (cmd_is(line, "HELP", &rest)) {
     (void)rest;
     proto_send(c, "OK commands: TEXT <s> | COLOR r g b | BG r g b | "
-                  "FILL r g b | SPEED ms | CLEAR | STATUS | PING\n");
+                  "FILL r g b | SPEED ms | EFFECT <name> | CLEAR | STATUS | "
+                  "PING\n");
   } else {
     proto_send(c, "ERR unknown command (try HELP)\n");
   }

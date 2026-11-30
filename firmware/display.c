@@ -34,7 +34,7 @@ static uint8_t palette[256][PLANES];
 /* Plane ON-time weights (busy-wait nop counts). Ratio 1:2.5:5:7.5 gives the
  * brightness weighting the stock firmware uses; absolute values set overall
  * brightness / flicker. */
-static const uint16_t plane_delay[PLANES] = { 100, 250, 500, 750 };
+static const uint16_t plane_delay[PLANES] = { 140, 350, 700, 1050 };
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -109,14 +109,28 @@ void display_scan_row(uint32_t row)
   if (row & 4u) addr |= (1u << 14);
   if (row & 8u) addr |= (1u << 15);
 
-  /* Visible bottom half -> PE0..PE2, visible top half -> PE3..PE5; the
-   * shift register is loaded right-to-left. */
-  const uint8_t *lo = &framebuffer[(row + SCAN_ROWS) * PANEL_W];
-  const uint8_t *hi = &framebuffer[row * PANEL_W];
+  /* The panel is mounted upside-down and backwards, so BOTH axes are
+   * mirrored: column x shows framebuffer column PANEL_W-1-x, and the row
+   * selected by address `row` shows framebuffer row (SCAN_ROWS-1-row) in the
+   * upper half and (PANEL_H-1-row) in the lower half.
+   *
+   * The upper half (PE3..PE5) is the top 16 rows, the lower half (PE0..PE2)
+   * the bottom 16 rows, and the shift register is loaded right-to-left. */
+  const uint8_t *lo = &framebuffer[(PANEL_H - 1u - row) * PANEL_W];
+  const uint8_t *hi = &framebuffer[(SCAN_ROWS - 1u - row) * PANEL_W];
+
+  /* OE is active low (PE6), so bit set = blanked. It is driven high for the
+   * whole time the shift register is being loaded and only released after
+   * the latch. Without this the panel keeps showing whatever was latched
+   * last (in particular the final row of the frame, which the main loop
+   * leaves on screen while it runs content_tick()/net_poll()) and that
+   * shows up as a phantom strip at the bottom edge. */
+  const uint32_t BLANK = 1u << PIN_OE;
 
   for (uint32_t plane = 0; plane < PLANES; plane++) {
-    /* LAT low; OE stays low (enabled) like the stock firmware */
-    GPIOE->BSRR = (1u << (PIN_LAT + 16)) | (1u << (PIN_OE + 16));
+    /* LAT low, OE blanked. Note that ODR is written as a whole word, so the
+     * OE and LAT levels have to be folded into every data write. */
+    GPIOE->BSRR = (1u << (PIN_LAT + 16));
 
     for (uint32_t x = 0; x < PANEL_W; x++) {
       uint32_t c0 = lo[PANEL_W - 1u - x];
@@ -125,23 +139,24 @@ void display_scan_row(uint32_t row)
       uint32_t d = (c0 ? palette[c0][plane] : 0u) |
                    ((c1 ? palette[c1][plane] : 0u) << 3);
 
-      GPIOE->ODR = d;                         /* CLK low, data valid */
-      GPIOE->ODR = d | (1u << PIN_CLK);       /* CLK high */
+      GPIOE->ODR = d | BLANK;                        /* CLK low, data valid */
+      GPIOE->ODR = d | BLANK | (1u << PIN_CLK);      /* CLK high */
     }
 
-    GPIOE->ODR = 0;                           /* CLK low, data 0 */
+    GPIOE->ODR = BLANK;                              /* CLK low, data 0 */
 
     /* row address */
     GPIOD->BSRR = ((1u << 2) | (0xFu << 12)) << 16;
     GPIOD->BSRR = addr;
 
-    /* settling / brightness delay */
-    delay_iters(plane_delay[plane]);
+    /* latch while still blanked so a half-loaded row is never shown */
+    GPIOE->ODR = BLANK | (1u << PIN_LAT);
+    GPIOE->ODR = BLANK;
 
-    /* latch */
-    GPIOE->BSRR = (1u << PIN_LAT);
-    delay_iters(10);
-    GPIOE->BSRR = (1u << (PIN_LAT + 16));
+    /* light this plane for its weighted share of the row time */
+    GPIOE->ODR = 0;                                  /* OE low = enabled */
+    delay_iters(plane_delay[plane]);
+    GPIOE->ODR = BLANK;                              /* blank again */
   }
 }
 

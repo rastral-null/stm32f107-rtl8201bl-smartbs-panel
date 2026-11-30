@@ -98,11 +98,23 @@ $(BUILD)/$(TARGET).bin: $(BUILD)/$(TARGET).elf
 flash: $(BUILD)/$(TARGET).bin
 	st-flash --reset write $< 0x08000000
 
+# Host-side unit tests for the platform-independent code (util.c, fmt.c).
+HOSTCC := cc
+TEST_BIN := $(BUILD)/test_util
+
+$(TEST_BIN): ../tests/test_util.c util.c fmt.c util.h fmt.h
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -std=c99 -O1 -g -Wall -Wextra -I. \
+	  ../tests/test_util.c util.c fmt.c -o $@
+
+test: $(TEST_BIN)
+	./$(TEST_BIN)
+
 restore:
 	st-flash --reset write $(HOME)/stm32_tablo/smart_bs_backup.bin 0x08000000
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all flash restore clean
+.PHONY: all flash test restore clean
 .DELETE_ON_ERROR:
