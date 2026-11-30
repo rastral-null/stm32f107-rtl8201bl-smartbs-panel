@@ -1,0 +1,23 @@
+# Vendored third-party source (fetched separately, see README)
+/third_party/
+
+# Build artifacts
+*.elf
+*.bin
+*.map
+*.o
+*.d
+
+# Firmware build outputs
+/firmware/test.elf
+/firmware/test.bin
+/firmware/test.map
+
+# Stock firmware dump (proprietary, kept out of the repo)
+/stock/
+*.dump.bin
+
+# Editor / OS noise
+*.swp
+*~
+.DS_Store
