@@ -9,6 +9,7 @@
 *.d
 
 # Firmware build outputs
+/firmware/build/
 /firmware/test.elf
 /firmware/test.bin
 /firmware/test.map

@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Smart BS — табло</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#0f1115;color:#e8e8e8;
+     font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+.w{max-width:520px;margin:0 auto;background:#181c22;border:1px solid #262c36;
+   border-radius:14px;padding:18px}
+h1{margin:0 0 2px;font-size:20px}
+.s{color:#7d8794;font-size:13px;margin-bottom:6px;min-height:18px}
+label{display:block;font-size:12px;text-transform:uppercase;letter-spacing:.06em;
+      color:#8b95a3;margin:16px 0 6px}
+input[type=text]{width:100%;padding:11px;border-radius:9px;border:1px solid #2c333e;
+      background:#0c0f13;color:#e8e8e8;font-size:16px}
+input[type=color]{width:64px;height:40px;padding:0;border:0;border-radius:9px;background:none}
+input[type=range]{width:100%;accent-color:#2f7cf6}
+.row{display:flex;align-items:center;gap:12px}
+.row input[type=range]{flex:1}
+button{padding:11px 18px;border:0;border-radius:9px;background:#2f7cf6;color:#fff;
+       font-size:15px;font-weight:600;cursor:pointer}
+button:active{transform:translateY(1px)}
+button.g{background:#2a313c}
+#m{margin-top:14px;font-size:13px;color:#8b95a3;white-space:pre-wrap;min-height:18px}
+</style>
+</head>
+<body>
+<div class="w">
+  <h1>Smart BS</h1>
+  <div class="s" id="s">подключение…</div>
+
+  <label for="t">Текст на табло</label>
+  <input id="t" type="text" maxlength="60" placeholder="Введите текст" autocomplete="off">
+
+  <label for="c">Цвет текста</label>
+  <div class="row">
+    <input id="c" type="color" value="#00c8ff">
+    <input id="v" type="range" min="10" max="300" step="5" value="40">
+    <span class="s" id="sl" style="margin:0">40 мс</span>
+  </div>
+
+  <div style="margin-top:18px;display:flex;gap:10px">
+    <button onclick="send()">Отправить</button>
+    <button class="g" onclick="go('/api/clear')">Очистить</button>
+  </div>
+
+  <div id="m"></div>
+</div>
+<script>
+var $ = function (id) { return document.getElementById(id); };
+var v = $('v'), sl = $('sl');
+v.oninput = function () { sl.textContent = v.value + ' мс'; };
+
+function go(path, body) {
+  return fetch(path, { method: 'POST', body: body || '' })
+    .then(function (r) { return r.text(); })
+    .then(function (t) { $('m').textContent = t; return t; })
+    .catch(function () { $('m').textContent = 'нет связи с табло'; });
+}
+
+function send() {
+  go('/api/color', $('c').value.slice(1))
+    .then(function () { return go('/api/speed', v.value); })
+    .then(function () { return go('/api/text', $('t').value); });
+}
+
+function status() {
+  fetch('/api/status').then(function (r) { return r.json(); }).then(function (j) {
+    $('s').textContent = j.ip + '  ·  uptime ' + j.uptime + ' с  ·  ' +
+                         (j.link ? 'сеть есть' : 'нет линка');
+    if (!$('t').value) { $('t').value = j.text; }
+    $('c').value = '#' + j.color;
+    v.value = j.speed; sl.textContent = j.speed + ' мс';
+  }).catch(function () { $('s').textContent = 'нет связи с табло'; });
+}
+
+status();
+setInterval(status, 10000);
+</script>
+</body>
+</html>
